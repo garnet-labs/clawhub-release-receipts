@@ -40,7 +40,7 @@ jobs:
           printf '::stop-commands::%s\n' "$stop_commands"
           timeout --kill-after=5s 75s docker run --name "$container" --pull never \
             --rm --init -i --user node --cap-drop ALL --security-opt no-new-privileges \
-            --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --workdir /tmp \
+            --read-only --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 --workdir /tmp \
             --pids-limit 128 --memory 1536m --env HOME=/tmp --env NPM_CONFIG_CACHE=/tmp/npm \
             node:22.23.5-bookworm-slim node --input-type=module - "$MCP" \
             < scripts/marketplace-receipt.mjs

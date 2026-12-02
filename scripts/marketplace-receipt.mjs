@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 // CognitionAI/devin-marketplace at 1cdf1ae1e52896e2a5a30bab67886488a61bd951.
@@ -38,15 +38,46 @@ function cachedVersion(name) {
   return null;
 }
 
+function sampleProcessChains(root, chains) {
+  const snapshot = new Map();
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    try {
+      const [, name, parent] = /^\d+ \((.*)\) \S+ (\d+) /s.exec(readFileSync(`/proc/${entry}/stat`, 'utf8')) ?? [];
+      if (name === undefined) continue;
+      const label = name === 'MainThread' ? basename(readlinkSync(`/proc/${entry}/exe`)) : name;
+      snapshot.set(Number(entry), { name: label, parent: Number(parent) });
+    } catch (error) {
+      if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+  for (const pid of snapshot.keys()) {
+    const chain = [];
+    for (let current = pid; snapshot.has(current) && chain.length < snapshot.size;) {
+      const { name, parent } = snapshot.get(current);
+      chain.unshift(name);
+      if (current === root) {
+        if (chains.size < 32) chains.add(JSON.stringify(chain));
+        break;
+      }
+      current = parent;
+    }
+  }
+}
+
 const selected = process.argv[2];
 if (!Object.hasOwn(cases, selected)) throw new Error('Unknown MCP case');
 const { args, env } = cases[selected];
 const child = spawn('npx', args, {
   detached: true,
   env: { ...process.env, ...env },
-  stdio: ['pipe', 'pipe', 'ignore'],
+  stdio: ['pipe', 'pipe', 'pipe'],
 });
 const lines = createInterface({ input: child.stdout });
+const chains = new Set();
+const stderrLimit = 2048;
+let stderr = Buffer.alloc(0);
+let stderrTruncated = false;
 let initialized = false;
 let finished = false;
 
@@ -54,6 +85,8 @@ function finish(outcome, details = {}) {
   if (finished) return;
   finished = true;
   clearTimeout(deadline);
+  clearInterval(sampler);
+  sampleProcessChains(child.pid, chains);
   if (child.pid !== undefined) {
     try {
       process.kill(-child.pid, 'SIGKILL');
@@ -63,6 +96,7 @@ function finish(outcome, details = {}) {
   }
   child.stdin.destroy();
   lines.close();
+  console.log(JSON.stringify({ launcherStderrTail: stderr.toString('utf8'), stderrTruncated, sampledChains: [...chains].map((chain) => JSON.parse(chain)) }));
   console.log(JSON.stringify({ mcp: selected, version: cachedVersion(args[1]), initialized, outcome, ...details }));
   if (outcome !== 'tools-listed') process.exitCode = 1;
 }
@@ -72,9 +106,15 @@ function send(message) {
 }
 
 const deadline = setTimeout(() => finish('timeout'), 60_000);
+const sampler = setInterval(() => sampleProcessChains(child.pid, chains), 25);
 child.once('error', () => finish('launcher-error'));
 child.once('close', (code) => finish('launcher-closed', { code }));
 child.stdin.on('error', () => {});
+child.stderr.on('data', (chunk) => {
+  const total = stderr.length + chunk.length;
+  stderrTruncated ||= total > stderrLimit;
+  stderr = Buffer.concat([stderr, chunk]).subarray(Math.max(0, total - stderrLimit));
+});
 lines.on('line', (line) => {
   if (finished) return;
   let reply;
