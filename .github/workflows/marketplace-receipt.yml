@@ -1,0 +1,49 @@
+name: Marketplace MCP receipt
+
+on:
+  push:
+    branches: ['devin/*-marketplace-receipt']
+    paths:
+      - .github/workflows/marketplace-receipt.yml
+      - scripts/marketplace-receipt.mjs
+
+permissions: {}
+
+jobs:
+  launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        mcp: [slack, firecrawl, mongodb]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: garnet-org/action@24833a47c19aad605bb10bcd9b8cad8f318ca187 # v2.6.0
+        with:
+          job_index: ${{ strategy.job-index }}
+          job_total: ${{ strategy.job-total }}
+      - name: Pull probe environment
+        run: docker pull node:22.23.5-bookworm-slim
+      - name: Resolve package and probe first stdio launch
+        env:
+          MCP: ${{ matrix.mcp }}
+        run: |
+          container="marketplace-$MCP"
+          stop_commands=$(cat /proc/sys/kernel/random/uuid)
+          trap 'printf "::%s::\n" "$stop_commands"; docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          printf '::stop-commands::%s\n' "$stop_commands"
+          timeout --kill-after=5s 75s docker run --name "$container" --pull never \
+            --rm --init -i --user node --cap-drop ALL --security-opt no-new-privileges \
+            --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --workdir /tmp \
+            --pids-limit 128 --memory 1536m --env HOME=/tmp --env NPM_CONFIG_CACHE=/tmp/npm \
+            node:22.23.5-bookworm-slim node --input-type=module - "$MCP" \
+            < scripts/marketplace-receipt.mjs
+      - name: Let sensor settle
+        if: always()
+        run: sleep 30
